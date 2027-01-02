@@ -1,0 +1,647 @@
+//NSal
+//@version=6
+strategy('[STR] Reballo v5-5-1 - D&C 2Regime Filter + Asset Override [6395]', overlay = false, pyramiding = 100, initial_capital = 1000000, risk_free_rate = 1, commission_value = 0.165, slippage = 1, max_bars_back = 5000)
+
+//=============================================================================
+// CONSTANTS
+//=============================================================================
+
+// Palette
+const color C_GREEN  = #089981
+const color C_RED    = #F23645
+const color C_WHITE  = #FFFFFF
+const color C_GREY   = #757575
+const color C_PURPLE = #56328F
+const color C_YELLOW = #FFEB3B
+
+// Strategy
+const float COMM_RATE    = 0.00165   // must match commission_value (0.165 %) in strategy()
+const float RF_RATE      = 0.01      // must match risk_free_rate (1 %) in strategy()
+const float MAX_LEVERAGE = 1.0       // target position never exceeds equity x this (no margin)
+
+// Time
+const float MS_PER_YEAR = 365.25 * 24 * 60 * 60 * 1000
+const int   MS_PER_365D = 365 * 86400000
+
+// Regime
+const int AC_LAG = 1              // autocorrelation lag
+
+// Display
+const int   DS_BANDS = 10         // equalizer blocks per side
+const float DS_GAP   = 0.25       // gap as a fraction of one block
+
+// Input groups
+const string GRP_TM = 'Time'
+const string GRP_MO = 'Momentum Settings'
+const string GRP_AC = 'Acceleration Settings'
+const string GRP_BO = 'Breakout Settings'
+const string GRP_BR = 'Breadth Settings'
+const string GRP_SK = 'Skew Settings'
+const string GRP_CR = 'Carry Settings'
+const string GRP_OS = 'Breadth Oversold Floor'
+const string GRP_RK = 'Risk Settings'
+const string GRP_OV = 'Asset Overrides'
+const string GRP_VR = 'VRP Settings'
+const string GRP_RE = 'Regime Settings'
+const string GRP_DS = 'Display'
+const string GRP_AL = 'Alert'
+
+//=============================================================================
+// INPUTS  (same order as v5-2-1, so saved settings map 1:1)
+//=============================================================================
+
+// Time
+startTime = input.time(timestamp('Jan 01 2006 00:00:00'), 'Start Time', group = GRP_TM)
+
+// Momentum
+moScalar8  = input.float(7.54724328568825, 'EMA 8 Scalar',  step = 0.01, group = GRP_MO)
+moScalar16 = input.float(5.21005774831381, 'EMA 16 Scalar', step = 0.01, group = GRP_MO)
+moScalar32 = input.float(3.52504542752014, 'EMA 32 Scalar', step = 0.01, group = GRP_MO)
+moScalar64 = input.float(2.40130429448997, 'EMA 64 Scalar', step = 0.01, group = GRP_MO)
+
+// Acceleration
+acScalar16 = input.float(1.54023587667678, 'EMA 16 Acceleration Scalar', step = 0.01, group = GRP_AC)
+acScalar32 = input.float(1.59274552693184, 'EMA 32 Acceleration Scalar', step = 0.01, group = GRP_AC)
+acScalar64 = input.float(1.56820373711164, 'EMA 64 Acceleration Scalar', step = 0.01, group = GRP_AC)
+
+// Breakout
+boScalar20 = input.float(0.87753471799372, 'Breakout 20 Scalar', step = 0.01, group = GRP_BO)
+boScalar40 = input.float(0.902037570174091, 'Breakout 40 Scalar', step = 0.01, group = GRP_BO)
+boScalar80 = input.float(0.905226390096011, 'Breakout 80 Scalar', step = 0.01, group = GRP_BO)
+
+// Breadth
+enableBreadth = input.bool(true, 'Enable Breadth Forecast', group = GRP_BR)
+brScalar      = input.float(40.0, 'Breadth Scalar', step = 0.1, group = GRP_BR, tooltip = 'Sign flips automatically on gold / USD tickers')
+brMarket      = input.string('Combined', 'Market', options = ['Combined', 'NYSE', 'NASDAQ', 'AMEX'], group = GRP_BR, tooltip = 'Source of new highs / new lows for the breadth forecast')
+
+// Skew
+skScalar60  = input.float(22.2908899191252, 'Skew 60 Scalar',  step = 0.1, group = GRP_SK)
+skScalar120 = input.float(23.5042865515027, 'Skew 120 Scalar', step = 0.1, group = GRP_SK)
+skScalar240 = input.float(22.5895560195153, 'Skew 240 Scalar', step = 0.1, group = GRP_SK)
+
+// Carry
+crScalar      = input.float(33, 'Carry Scalar', step = 0.01, group = GRP_CR)
+enableManDiv  = input.bool(false, 'Enable Manual Dividend Yield', group = GRP_CR)
+manDivYield   = input.float(0.02, 'Manual Dividend Yield (%)', step = 0.01, group = GRP_CR, tooltip = 'Decimal: 0.02 = 2 %')
+enableCashAdj = input.bool(true, 'Subtract T-bill Yield from Carry', group = GRP_CR, tooltip = 'ON = carry uses dividend yield minus the 3-month T-bill yield')
+cashRateSym   = input.symbol('TVC:US03MY', 'Cash Rate Symbol (yield in %)', group = GRP_CR)
+
+// Breadth oversold buy floor (weekly S5TH)
+flSymbol    = input.symbol('S5TH', 'Breadth Source (weekly)', group = GRP_OS)
+flThreshold = input.int(20, 'Breadth Oversold Threshold', group = GRP_OS)
+flFloor     = input.float(1.0, 'Oversold Buy Floor (forecast units, max 2.0)', minval = 0.0, maxval = 2.0, step = 0.1, group = GRP_OS)
+flDecayBars = input.int(60, 'Oversold Floor Decay (bars)', minval = 1, group = GRP_OS, tooltip = 'After oversold ends, the forecast floor fades linearly to 0 over N bars. Cancelled early if the forecast breaks below its low during oversold.')
+flFloorMode = input.string('Bonus', 'Floor Mode', options = ['Max', 'Bonus'], group = GRP_OS, tooltip = 'Max: forecast = max(forecast, floor). Bonus: forecast = forecast + floor (added before clipping, decays with the floor).')
+
+// Risk
+volEmaLen = input.int(32, 'Exponential SD Length', group = GRP_RK)
+volAvgLen = input.int(2560, 'Average SD Length', group = GRP_RK, tooltip = 'Fixed at 2560 on 1D and 5000 on 4h')
+riskPct   = input.float(0.025, 'Risk per Trade (%)', step = 0.005, group = GRP_RK, tooltip = 'Decimal: 0.025 = 2.5 %')
+bufferPct = input.float(0.2, 'Change Sensitivity (%)', maxval = 1, step = 0.1, group = GRP_RK, tooltip = 'Buffer around the optimal position (0.2 = 20 %). Higher = less frequent trades')
+fdm       = input.float(1.6, 'Forecast Diversification Multiplier', step = 0.01, group = GRP_RK)
+capUpper  = input.int(20, 'Upper Forecast Cap', group = GRP_RK)
+capLower  = input.int(-20, 'Lower Forecast Cap', group = GRP_RK)
+minHold   = input.float(0.0, 'Minimum Holding', step = 0.05, group = GRP_RK)
+
+// Asset overrides
+enableOv = input.bool(true, 'Enable Asset Overrides', group = GRP_OV, tooltip = 'OFF = same behaviour as v4 on every ticker')
+
+// VRP
+enableVRP   = input.bool(true, 'Enable VRP', group = GRP_VR)
+vrpLen      = input.int(21, 'Realized Vol Window', group = GRP_VR)
+vrpNormLen  = input.int(252, 'VRP Normalization', group = GRP_VR)
+vrpStrength = input.float(0.15, 'Multiplier Strength', group = GRP_VR)
+
+// Regime
+enableRegime  = input.bool(true, 'Enable Regime Filter', group = GRP_RE, tooltip = 'OFF = equal weight for every engine (no trend / reversal tilt)')
+regStrength   = input.float(0.5, 'Multiplier Strength (±)', minval = 0.05, maxval = 0.5, step = 0.05, group = GRP_RE)
+regEmaLen     = input.int(16, 'EMA Smoothing', minval = 1, maxval = 100, group = GRP_RE)
+regRankLen    = input.int(252, 'Percentile Rank Lookback', minval = 50, maxval = 2520, group = GRP_RE)
+regWeightER   = input.float(0.4, 'Weight: ER', minval = 0.0, maxval = 1.0, step = 0.05, group = GRP_RE)
+regWeightRVAC = input.float(0.6, 'Weight: RelVol+AC', minval = 0.0, maxval = 1.0, step = 0.05, group = GRP_RE)
+
+// Display
+dsBlocks   = input.bool(true,  'Show Forecast Blocks (sizing forecast x10)', group = GRP_DS)
+dsComp     = input.bool(true,  'Show Component Forecast Lines', group = GRP_DS)
+dsComb     = input.bool(false, 'Show Combined Forecast Line', group = GRP_DS)
+dsEvent    = input.bool(true,  'Highlight Buy / Trim / Exit bars', group = GRP_DS)
+dsPrice    = input.bool(true,  'Show Buy / Trim / Exit on price chart', group = GRP_DS)
+dsBright   = input.float(4, 'Bottom Block Brightness (0 - 10)', minval = 0, maxval = 10, step = 0.5, group = GRP_DS)
+dsCurve    = input.float(1, 'Range Contrast', minval = 0.1, maxval = 3.0, step = 0.05, group = GRP_DS)
+dsUpWeak   = input.color(C_GREEN, 'Up (weak / strong)', group = GRP_DS, inline = 'up')
+dsUpStrong = input.color(C_GREEN, '', group = GRP_DS, inline = 'up')
+dsDnWeak   = input.color(C_RED, 'Down (weak / strong)', group = GRP_DS, inline = 'dn')
+dsDnStrong = input.color(C_RED, '', group = GRP_DS, inline = 'dn')
+
+// Alert (kept last so earlier input ids stay unchanged)
+webhookSecret = input.string('', 'Webhook Secret', group = GRP_AL, display = display.none, tooltip = 'Entered per chart, not stored in the code')
+
+//=============================================================================
+// EFFECTIVE SETTINGS  (asset overrides + timeframe rules; inputs stay untouched)
+//=============================================================================
+
+tk           = syminfo.ticker
+inTimeWindow = time >= startTime
+
+// Ticker groups
+isGold       = tk == 'IAUM' or tk == 'IAU' or tk == 'XAUUSD'
+isBond       = tk == 'PIMIX' or tk == 'PYLD'
+isBtc        = tk == 'BTCUSD'
+isInvBreadth = tk == 'IAU' or tk == 'GLD' or tk == 'IAUI' or tk == 'CTA' or tk == 'XAUUSD' or tk == 'UUP'   // breadth works inverted
+isNoDiv      = tk == 'IAU' or tk == 'IAUM' or tk == 'BTCUSD' or tk == 'XAUUSD'                              // pays no dividend
+
+// Which components the override switches off
+ovNoBreadth = enableOv and (isGold or isBond or isBtc)
+ovNoCarry   = enableOv and (isGold or isBtc)
+ovNoVRP     = enableOv and (isGold or isBond or isBtc)
+ovNoFloor   = enableOv and (isGold or isBond or isBtc)
+
+// Effective values used everywhere below
+useBreadth   = enableBreadth and not ovNoBreadth
+useCarry     = not ovNoCarry
+useVRP       = enableVRP and not ovNoVRP
+floorSize    = ovNoFloor ? 0.0 : flFloor
+brScalarEff  = isInvBreadth ? -math.abs(brScalar) : brScalar
+volAvgLenEff = timeframe.isdaily ? 2560 : timeframe.isminutes and timeframe.multiplier == 240 ? 5000 : volAvgLen
+
+//=============================================================================
+// HELPERS
+//=============================================================================
+
+// Clip a forecast to [capLower, capUpper]
+f_cap(float x) =>
+    math.max(capLower, math.min(capUpper, x))
+
+// Clip a sizing forecast (forecast / 10) to [minHold, capUpper / 10]
+f_capSize(float x) =>
+    math.max(minHold, math.min(capUpper / 10.0, x))
+
+//=============================================================================
+// SIGNAL DATA  (leveraged ETFs read signals from their unleveraged index ETF)
+//=============================================================================
+
+signalTicker = switch tk
+    'SSO' => 'AMEX:SPY'
+    'EFO' => 'AMEX:EFA'
+    'EET' => 'AMEX:EEM'
+    'QLD' => 'NASDAQ:QQQ'
+    => syminfo.tickerid
+
+sigClose     = request.security(signalTicker, timeframe.period, close,    barmerge.gaps_off, barmerge.lookahead_off)
+sigPrevClose = request.security(signalTicker, timeframe.period, close[1], barmerge.gaps_off, barmerge.lookahead_off)
+sigHigh      = request.security(signalTicker, timeframe.period, high,     barmerge.gaps_off, barmerge.lookahead_off)
+sigLow       = request.security(signalTicker, timeframe.period, low,      barmerge.gaps_off, barmerge.lookahead_off)
+
+//=============================================================================
+// DIVIDEND YIELD  (trailing 12 months, signal instrument)
+//=============================================================================
+
+divEvent = request.dividends(signalTicker, dividends.gross, barmerge.gaps_on, barmerge.lookahead_off)
+
+var array<float> divAmt  = array.new<float>()
+var array<int>   divTime = array.new<int>()
+
+if not na(divEvent) and divEvent > 0
+    array.push(divAmt, divEvent)
+    array.push(divTime, time)
+
+while array.size(divTime) > 0 and time - array.get(divTime, 0) > MS_PER_365D
+    array.shift(divTime)
+    array.shift(divAmt)
+
+ttmDiv      = array.size(divAmt) > 0 ? array.sum(divAmt) : 0.0
+ttmYield    = sigClose > 0 ? ttmDiv / sigClose : 0.0
+expectedDiv = isNoDiv ? 0.0 : enableManDiv ? manDivYield : ttmYield
+
+//=============================================================================
+// INSTRUMENT RISK
+//=============================================================================
+
+// Blended daily % vol: 70 % recent EWMA + 30 % long-run average
+f_blendVol(float r) =>
+    float recent  = math.sqrt(ta.ema(math.pow(r, 2), volEmaLen))
+    float longRun = nz(ta.sma(recent, volAvgLenEff), recent)
+    0.7 * recent + 0.3 * longRun
+
+// Two return series: signal instrument (e.g. SPY) and execution instrument (chart symbol, e.g. SSO)
+sigRet  = (sigClose - sigPrevClose) / sigPrevClose
+execRet = (close - close[1]) / close[1]
+
+sigVolPct    = f_blendVol(sigRet)    // signal space -> forecast denominators
+execVolPct   = f_blendVol(execRet)   // exec space   -> position sizing
+instRisk     = math.round(sigVolPct * 16, 6)
+instRiskExec = math.round(execVolPct * 16, 6)
+
+sigPriceVol  = sigVolPct * sigClose  // signal % vol x signal price
+execPriceVol = execVolPct * close    // exec % vol x exec price
+
+// Return moments shared by the three skew speeds
+sigRet2 = sigRet * sigRet
+sigRet3 = sigRet2 * sigRet
+
+//=============================================================================
+// VRP  (implied minus realised variance -> bounded forecast multiplier)
+//=============================================================================
+
+// Last completed daily observations (no repaint)
+vixVar = request.security('CBOE:VIX', 'D', math.pow(close[1] / 100.0, 2), lookahead = barmerge.lookahead_on)
+spyRV  = request.security('AMEX:SPY', 'D', 252.0 * math.pow(ta.stdev(math.log(close / close[1]), vrpLen)[1], 2), lookahead = barmerge.lookahead_on)
+
+vrp     = vixVar - spyRV
+vrpMean = ta.sma(vrp, vrpNormLen)
+vrpSD   = ta.stdev(vrp, vrpNormLen)
+vrpZ    = vrpSD > 0 ? (vrp - vrpMean) / vrpSD : 0.0
+
+vrpSignal     = math.max(-1.0, math.min(1.0, vrpZ / 2.0))
+vrpMultiplier = 1.0 + vrpStrength * vrpSignal
+
+//=============================================================================
+// REGIME  (ER + relative vol + autocorrelation, 3 speeds -> trend / reversal weights)
+//=============================================================================
+
+// Kaufman efficiency ratio: |net move| / sum(|bar moves|)
+f_efficiencyRatio(int len) =>
+    float direction  = math.abs(sigClose - sigClose[len])
+    float volatility = math.sum(math.abs(sigClose - sigClose[1]), len)
+    volatility > 0 ? direction / volatility : 0.5
+
+// Trend score from relative vol (fast vs 4x slow) and lag-1 autocorrelation
+f_relVolAutocorr(int fastLen) =>
+    int   slowLen  = fastLen * 4
+    float volFast  = ta.stdev(sigClose / sigClose[1], fastLen) * math.sqrt(252)
+    float volSlow  = ta.stdev(sigClose / sigClose[1], slowLen) * math.sqrt(252)
+    float relVol   = not na(volFast) and not na(volSlow) and volSlow != 0.0 ? volFast / volSlow : na
+    float autocorr = ta.correlation(sigClose - sigClose[AC_LAG], sigClose[AC_LAG] - sigClose[AC_LAG * 2], fastLen)
+    float rvTerm   = not na(relVol) ? 1.0 - math.min(relVol, 2.0) / 2.0 : na
+    float acTerm   = not na(autocorr) ? (math.max(autocorr, -1.0) + 1.0) / 2.0 : na
+    not na(rvTerm) and not na(acTerm) ? rvTerm * 0.5 + acTerm * 0.5 : na
+
+erRaw   = (f_efficiencyRatio(16) + f_efficiencyRatio(32) + f_efficiencyRatio(64)) / 3.0
+rvacRaw = (f_relVolAutocorr(16) + f_relVolAutocorr(32) + f_relVolAutocorr(64)) / 3.0
+
+// Percentile rank -> [0, 1], weighted combine -> trend score [0, 1]
+scoreER    = ta.percentrank(erRaw, regRankLen) / 100.0
+scoreRVAC  = ta.percentrank(rvacRaw, regRankLen) / 100.0
+wSum       = regWeightER + regWeightRVAC
+trendScore = wSum > 0 ? (regWeightER * scoreER + regWeightRVAC * scoreRVAC) / wSum : 0.5
+
+// Multipliers: strength-based, EMA smoothed (EMA runs every bar, then the toggle picks)
+divEma   = ta.ema(1.0 + (trendScore - 0.5) * 2.0 * regStrength, regEmaLen)
+convEma  = ta.ema(1.0 - (trendScore - 0.5) * 2.0 * regStrength, regEmaLen)
+divMult  = enableRegime ? divEma : 1.0
+convMult = enableRegime ? convEma : 1.0
+
+// Share of total weight per engine
+nDivEngines    = useBreadth ? 4 : 3   // Momentum, Acceleration, Breakout, (Breadth)
+nConvEngines   = useCarry ? 2 : 1     // Skew, (Carry)
+regimeTotal    = divMult * nDivEngines + convMult * nConvEngines
+regimeTrending = divMult / regimeTotal
+regimeReverse  = convMult / regimeTotal
+isRangeBound   = regimeTrending <= regimeReverse
+
+//=============================================================================
+// FORECAST: BREADTH  (new highs vs new lows, level based)
+//=============================================================================
+
+brHighSym = switch brMarket
+    'NYSE'   => 'MAHN'
+    'NASDAQ' => 'MAHQ'
+    'AMEX'   => 'MAHA'
+    => '(HIGN+HIGQ+HIGA)/3.0'
+
+brLowSym = switch brMarket
+    'NYSE'   => 'MALN'
+    'NASDAQ' => 'MALQ'
+    'AMEX'   => 'MALA'
+    => '(LOWN+LOWQ+LOWA)/3.0'
+
+brHighs = request.security(brHighSym, 'D', close, barmerge.gaps_off, barmerge.lookahead_off)
+brLows  = request.security(brLowSym,  'D', close, barmerge.gaps_off, barmerge.lookahead_off)
+
+brDen  = brHighs + brLows
+hliRaw = brDen != 0 ? (brHighs / brDen) * 100.0 : na
+hliAvg = (ta.ema(hliRaw, 16) + ta.ema(hliRaw, 32) + ta.ema(hliRaw, 64)) / 3.0
+
+cappedForcBt = f_cap(((hliAvg - 50.0) / 50.0) * brScalarEff)
+
+//=============================================================================
+// FORECAST: MOMENTUM  (EWMAC fast vs 4x slow, signal price vol denominator)
+//=============================================================================
+
+f_ewmacScaled(int fastLen, float scalar) =>
+    float ewmac = ta.ema(sigClose, fastLen) - ta.ema(sigClose, fastLen * 4)
+    ewmac / (math.abs(sigPriceVol) < 1e-10 ? 1e-10 : sigPriceVol) * scalar
+
+scaledForc8  = f_ewmacScaled(8,  moScalar8)
+scaledForc16 = f_ewmacScaled(16, moScalar16)
+scaledForc32 = f_ewmacScaled(32, moScalar32)
+scaledForc64 = f_ewmacScaled(64, moScalar64)
+
+cappedForcMo = (f_cap(scaledForc8) + f_cap(scaledForc16) + f_cap(scaledForc32) + f_cap(scaledForc64)) / 4.0
+
+//=============================================================================
+// FORECAST: ACCELERATION  (change in momentum over its own length)
+//=============================================================================
+
+f_accelCapped(int lag, float scaledForc, float scalar) =>
+    f_cap((scaledForc - scaledForc[lag]) * scalar)
+
+cappedForcAc = (f_accelCapped(16, scaledForc16, acScalar16) + f_accelCapped(32, scaledForc32, acScalar32) + f_accelCapped(64, scaledForc64, acScalar64)) / 3.0
+
+//=============================================================================
+// FORECAST: BREAKOUT  (position inside the N-bar range)
+//=============================================================================
+
+f_breakoutCapped(int len, float scalar) =>
+    float hh  = ta.highest(sigHigh, len)
+    float ll  = ta.lowest(sigLow, len)
+    float rng = hh - ll
+    float raw = rng != 0.0 ? 40.0 * (sigClose - (hh + ll) / 2.0) / rng : 0.0
+    f_cap(ta.ema(raw, math.max(1, int(len / 4))) * scalar)
+
+cappedForcBo = (f_breakoutCapped(20, boScalar20) + f_breakoutCapped(40, boScalar40) + f_breakoutCapped(80, boScalar80)) / 3.0
+
+//=============================================================================
+// FORECAST: SKEW  (negative skew -> positive forecast)
+//=============================================================================
+
+f_skewCapped(int len, float scalar) =>
+    int   n        = math.max(len, 2)
+    float mean     = ta.sma(sigRet, n)
+    float m2       = ta.sma(sigRet2, n)
+    float m3       = ta.sma(sigRet3, n)
+    float mu3      = m3 - 3.0 * mean * m2 + 2.0 * math.pow(mean, 3.0)
+    float variance = m2 - mean * mean
+    float stdv     = variance > 0 ? math.sqrt(variance) : na
+    float skewForc = not na(stdv) and stdv != 0.0 ? -mu3 / math.pow(stdv, 3.0) : 0.0
+    f_cap(ta.ema(skewForc, math.max(1, int(n / 4))) * scalar)
+
+cappedForcSk = (f_skewCapped(60, skScalar60) + f_skewCapped(120, skScalar120) + f_skewCapped(240, skScalar240)) / 3.0
+
+//=============================================================================
+// FORECAST: CARRY  (dividend yield minus T-bill, risk adjusted)
+//=============================================================================
+
+cashRate   = request.security(cashRateSym, 'D', close[1], lookahead = barmerge.lookahead_on) / 100.0   // last completed day, no repaint
+excessYld  = expectedDiv - (enableCashAdj ? nz(cashRate, 0.0) : 0.0)
+baseCrForc = instRisk > 0 ? excessYld * crScalar / instRisk : 0.0
+
+f_carryCapped(int len, float src) =>
+    f_cap(ta.ema(src, len))
+
+cappedForcCr = (f_carryCapped(20, baseCrForc) + f_carryCapped(60, baseCrForc) + f_carryCapped(120, baseCrForc)) / 3.0
+
+//=============================================================================
+// BREADTH OVERSOLD  (weekly S5TH -> sticky buy floor)
+//=============================================================================
+
+flBreadth  = request.security(flSymbol, 'W', close, barmerge.gaps_off, barmerge.lookahead_off)
+flOversold = flBreadth < flThreshold
+
+//=============================================================================
+// COMBINED FORECAST
+//=============================================================================
+
+combForc = cappedForcMo * regimeTrending +
+  cappedForcAc * regimeTrending +
+  cappedForcBo * regimeTrending +
+  (useCarry ? cappedForcCr * regimeReverse : 0.0) +
+  cappedForcSk * regimeReverse +
+  (useBreadth ? cappedForcBt * regimeTrending : 0.0)
+
+vrpAdjForc     = useVRP ? combForc * vrpMultiplier : combForc
+cappedCombForc = f_cap(vrpAdjForc * fdm)
+rawCombForc    = cappedCombForc / 10.0
+
+// Sticky buy floor (forecast space): full while oversold, linear decay after,
+// cancelled early if the forecast breaks below its low recorded during oversold
+var float osForcLow   = na
+var bool  floorFailed = false
+barsSinceOS = ta.barssince(flOversold)   // global call -> consistent history every bar
+
+if flOversold
+    osForcLow   := flOversold[1] and not na(osForcLow) ? math.min(osForcLow, cappedCombForc) : cappedCombForc   // reset at each new oversold episode
+    floorFailed := false
+else if not na(osForcLow) and cappedCombForc < osForcLow
+    floorFailed := true   // latched until the next oversold episode
+
+decayW      = flOversold ? 1.0 : (not na(barsSinceOS) and barsSinceOS <= flDecayBars and not floorFailed) ? 1.0 - float(barsSinceOS) / flDecayBars : 0.0
+effFloor    = floorSize * decayW
+adjCombForc = flFloorMode == 'Bonus' ? f_capSize(rawCombForc + effFloor) : f_capSize(math.max(rawCombForc, effFloor))
+
+//=============================================================================
+// POSITION SIZING + SIGNALS
+//=============================================================================
+
+// Optimal position from execution instrument price vol, capped at what equity can hold
+capitalRisk     = strategy.equity * riskPct
+basePos         = execPriceVol > 0 ? capitalRisk / execPriceVol : 0.0
+maxPosition     = math.floor(strategy.equity * MAX_LEVERAGE / (close * (1.0 + COMM_RATE)))
+optimalPosition = math.min(math.round(basePos * adjCombForc), maxPosition)
+
+// Buffer zone around the optimal position
+bufferWidth = math.max(1.0, bufferPct * math.abs(optimalPosition))
+lowerBuffer = math.round(optimalPosition - bufferWidth, 0)
+upperBuffer = math.round(optimalPosition + bufferWidth, 0)
+currentSize = strategy.position_size
+availCash   = strategy.equity - (currentSize * close)
+
+needMore = optimalPosition > 0 and currentSize < lowerBuffer
+needLess = currentSize > 0 and currentSize > upperBuffer
+needExit = currentSize > 0 and optimalPosition <= 0
+
+// Buys are clamped to what cash can cover, so partial fills still execute
+idealQty      = needMore ? math.abs(math.round(lowerBuffer - currentSize, 0)) : needLess ? math.abs(math.round(currentSize - upperBuffer, 0)) : 0
+affordableQty = availCash > 0 ? math.floor(availCash / (close * (1.0 + COMM_RATE))) : 0
+deltaQty      = needMore ? math.min(idealQty, affordableQty) : idealQty
+
+buySignal = needMore and deltaQty >= 1
+trimLong  = needLess and deltaQty >= 1
+exitLong  = needExit
+
+targetSize        = exitLong ? 0.0 : buySignal ? currentSize + deltaQty : trimLong ? currentSize - deltaQty : currentSize
+currentProportion = math.round(targetSize * close / strategy.equity, 2)
+
+//=============================================================================
+// EXECUTION + ALERT
+//=============================================================================
+
+if exitLong and inTimeWindow
+    strategy.close_all(comment = 'Exit')
+else if buySignal and inTimeWindow
+    strategy.entry('B', strategy.long, qty = deltaQty)
+else if trimLong and inTimeWindow
+    strategy.close('B', qty = deltaQty, comment = 'Trim')
+
+alertAction = buySignal ? 'buy' : (trimLong or exitLong) ? 'trim_exit' : 'hold'
+alertMsg    = '{"secret":"' + webhookSecret + '","ticker":"' + tk + '","action":"' + alertAction + '","proportion":' + str.tostring(currentProportion) + ',"forecast":' + str.tostring(adjCombForc) + ',"instRisk":' + str.tostring(instRiskExec) + '}'
+
+if inTimeWindow
+    alert(alertMsg, alert.freq_once_per_bar_close)
+
+//=============================================================================
+// PERFORMANCE METRICS
+//=============================================================================
+
+// Average drawdown per closed trade
+var float sumAllDD  = 0.0
+var float sumWinDD  = 0.0
+var float sumLossDD = 0.0
+var int   nWinDD    = 0
+var int   nLossDD   = 0
+var int   lastClosedTrades = 0
+
+if strategy.closedtrades > lastClosedTrades
+    for i = lastClosedTrades to strategy.closedtrades - 1
+        float posValue = math.abs(strategy.closedtrades.entry_price(i) * strategy.closedtrades.size(i))
+        float ddPerc   = posValue != 0 ? math.abs(strategy.closedtrades.max_drawdown(i)) / posValue : na
+        if not na(ddPerc)
+            sumAllDD += ddPerc
+            if strategy.closedtrades.profit(i) >= 0
+                sumWinDD += ddPerc
+                nWinDD   += 1
+            else
+                sumLossDD += ddPerc
+                nLossDD   += 1
+    lastClosedTrades := strategy.closedtrades
+
+avgTradeDD = (nWinDD + nLossDD) > 0 ? sumAllDD / (nWinDD + nLossDD) : na   // divide by trades actually measured
+
+// Average annual return (includes open P&L)
+var int firstTradeTime = na
+if strategy.opentrades + strategy.closedtrades > 0 and na(firstTradeTime)
+    firstTradeTime := time
+
+yearsActive     = (time - firstTradeTime) / MS_PER_YEAR
+totReturn       = strategy.equity / strategy.initial_capital - 1.0
+avgAnnualReturn = yearsActive > 0 ? (math.pow(1.0 + totReturn, 1.0 / yearsActive) - 1.0) * 100 : na
+
+// Sharpe ratio: annualised from bars counted / calendar years elapsed (works on any timeframe or session)
+var float sumRet       = 0.0
+var float sumSqRet     = 0.0
+var int   nRet         = 0
+var int   firstRetTime = na
+
+if not na(firstTradeTime) and time > firstTradeTime and not na(strategy.equity) and not na(strategy.equity[1])
+    float barRet = strategy.equity / strategy.equity[1] - 1.0
+    sumRet   += barRet
+    sumSqRet += barRet * barRet
+    nRet     += 1
+    if na(firstRetTime)
+        firstRetTime := time[1]   // start of the first return interval
+
+yearsSample = not na(firstRetTime) ? (time - firstRetTime) / MS_PER_YEAR : na
+barsPerYear = not na(yearsSample) and yearsSample > 0 ? nRet / yearsSample : na
+
+meanBar     = nRet > 0 ? sumRet / nRet : na
+varBar      = nRet > 0 ? (sumSqRet / nRet) - meanBar * meanBar : na
+stdBar      = not na(varBar) and varBar > 0 ? math.sqrt(varBar) : na
+excessBar   = not na(meanBar) ? meanBar - RF_RATE / barsPerYear : na
+sharpeRatio = not na(stdBar) and stdBar > 0 and not na(excessBar) ? excessBar / stdBar * math.sqrt(barsPerYear) : na
+
+//=============================================================================
+// TABLE  (cells refresh every bar so the live bar shows current values)
+//=============================================================================
+
+var table perfTable = table.new(position.middle_right, 1, 7, bgcolor = color.new(color.black, 100), frame_width = 1, border_width = 1)
+
+f_cell(int row, string txt, color bg, string tip) =>
+    table.cell(perfTable, 0, row, txt, text_size = size.normal, bgcolor = bg, text_color = color.white, text_halign = text.align_center, tooltip = tip)
+
+perfBg     = strategy.netprofit > 0 ? C_GREEN : C_RED
+regimeIcon = not enableRegime ? ' ⚪' : isRangeBound ? ' ❄️' : ' 🔥'
+regimeTip  = not enableRegime ? ' (Regime filter OFF)' : isRangeBound ? ' (Range-bound)' : ' (Trending)'
+ovText     = (ovNoBreadth ? 'B' : '') + (ovNoCarry ? 'C' : '') + (ovNoVRP ? 'V' : '') + (ovNoFloor ? 'F' : '')   // B = Breadth, C = Carry, V = VRP, F = Buy Floor
+
+f_cell(0, str.tostring(avgAnnualReturn, format.percent),          perfBg,                 'Average Annual Return')
+f_cell(1, str.tostring(math.round(sharpeRatio, 3)),               color.new(perfBg, 20),  'Sharpe Ratio')
+f_cell(2, str.tostring(avgTradeDD * 100, format.percent),         color.new(C_RED, 30),   'Average Drawdown per Trade')
+f_cell(3, str.tostring(math.round(adjCombForc, 2)) + regimeIcon,  color.new(C_WHITE, 90), 'Forecast used for sizing (after sticky floor)' + regimeTip)
+f_cell(4, str.tostring(instRiskExec * 100, format.percent),       color.new(C_RED, 70),   'Instrument Risk')
+f_cell(5, str.tostring(currentProportion * 100, format.percent),  color.new(C_WHITE, 90), 'Target position (% of equity)')
+if ovText != ''   // shown only on override tickers
+    f_cell(6, 'NO: ' + ovText, color.new(C_WHITE, 90), 'Asset override is switching off: B = Breadth, C = Carry, V = VRP, F = Oversold Buy Floor')
+
+//=============================================================================
+// VISUALS  (display only; nothing below changes trades)
+//=============================================================================
+
+lineColor   = cappedCombForc >= 0 ? color.from_gradient(cappedCombForc, 0.0, 5.0, C_WHITE, C_GREEN) : color.from_gradient(cappedCombForc, -5.0, 0.0, C_RED, C_WHITE)
+regimeColor = isRangeBound ? C_WHITE : C_GREY
+
+// Component forecasts
+plot(dsComp ? cappedForcMo : na,                 'Momentum Forecast',     color.new(C_GREEN, 0),  2, linestyle = plot.linestyle_dotted)
+plot(dsComp ? cappedForcAc : na,                 'Acceleration Forecast', color.new(C_GREEN, 30), 2, linestyle = plot.linestyle_dotted)
+plot(dsComp ? cappedForcBo : na,                 'Break-out Forecast',    color.new(C_GREEN, 60), 2, linestyle = plot.linestyle_dotted)
+plot(dsComp and useBreadth ? cappedForcBt : na,  'Breadth Forecast',      C_PURPLE,               2, linestyle = plot.linestyle_dotted)
+plot(dsComp ? cappedForcSk : na,                 'Skew Forecast',         C_RED,                  2, linestyle = plot.linestyle_dotted)
+plot(dsComp and useCarry ? cappedForcCr : na,    'Carry Forecast',        color.new(C_RED, 30),   2, linestyle = plot.linestyle_dotted)
+
+// Oversold floor state
+bgcolor(floorSize > 0 and flOversold ? color.new(C_GREEN, 90) : effFloor > 0 ? color.new(C_GREEN, 95) : na, title = 'Filter State')
+
+// Equalizer blocks
+//   Up   = sizing forecast (adjCombForc x10, 0..+20)
+//   Down = cappedCombForc below 0 (0..-20)
+//   Buy  = every lit up block solid green; Trim / Exit = top up block red (block 1 on exit)
+blkUnit  = capUpper / DS_BANDS
+sizeForc = adjCombForc * 10.0
+blkLvl   = math.min(DS_BANDS, math.max(0, int(math.round(nz(sizeForc) / blkUnit))))
+dnLvl    = math.min(DS_BANDS, math.max(0, int(math.round(-math.min(0.0, nz(cappedCombForc)) / blkUnit))))
+blkDimT  = 100 - 10 * dsBright
+
+f_shade(int k, color cWeak, color cStrong) =>
+    float pc = math.pow(float(k - 1) / float(DS_BANDS - 1), dsCurve)
+    color.new(color.from_gradient(pc, 0.0, 1.0, cWeak, cStrong), blkDimT * (1.0 - pc))
+
+f_upBlk(int k) =>
+    bool  lit   = k <= blkLvl
+    bool  isTop = k == math.max(blkLvl, 1)
+    bool  evOn  = dsEvent and (buySignal ? (lit or isTop) : (trimLong or exitLong) and isTop)
+    color evCol = buySignal ? C_GREEN : C_RED
+    evOn ? evCol : lit ? f_shade(k, dsUpWeak, dsUpStrong) : color(na)
+
+f_dnBlk(int k) =>
+    k <= dnLvl ? f_shade(k, dsDnWeak, dsDnStrong) : color(na)
+
+plot(dsBlocks ?  1 * blkUnit : na, 'Blk 1',  f_upBlk(1),  style = plot.style_columns, histbase = (0 + DS_GAP) * blkUnit, display = display.pane, editable = false)
+plot(dsBlocks ?  2 * blkUnit : na, 'Blk 2',  f_upBlk(2),  style = plot.style_columns, histbase = (1 + DS_GAP) * blkUnit, display = display.pane, editable = false)
+plot(dsBlocks ?  3 * blkUnit : na, 'Blk 3',  f_upBlk(3),  style = plot.style_columns, histbase = (2 + DS_GAP) * blkUnit, display = display.pane, editable = false)
+plot(dsBlocks ?  4 * blkUnit : na, 'Blk 4',  f_upBlk(4),  style = plot.style_columns, histbase = (3 + DS_GAP) * blkUnit, display = display.pane, editable = false)
+plot(dsBlocks ?  5 * blkUnit : na, 'Blk 5',  f_upBlk(5),  style = plot.style_columns, histbase = (4 + DS_GAP) * blkUnit, display = display.pane, editable = false)
+plot(dsBlocks ?  6 * blkUnit : na, 'Blk 6',  f_upBlk(6),  style = plot.style_columns, histbase = (5 + DS_GAP) * blkUnit, display = display.pane, editable = false)
+plot(dsBlocks ?  7 * blkUnit : na, 'Blk 7',  f_upBlk(7),  style = plot.style_columns, histbase = (6 + DS_GAP) * blkUnit, display = display.pane, editable = false)
+plot(dsBlocks ?  8 * blkUnit : na, 'Blk 8',  f_upBlk(8),  style = plot.style_columns, histbase = (7 + DS_GAP) * blkUnit, display = display.pane, editable = false)
+plot(dsBlocks ?  9 * blkUnit : na, 'Blk 9',  f_upBlk(9),  style = plot.style_columns, histbase = (8 + DS_GAP) * blkUnit, display = display.pane, editable = false)
+plot(dsBlocks ? 10 * blkUnit : na, 'Blk 10', f_upBlk(10), style = plot.style_columns, histbase = (9 + DS_GAP) * blkUnit, display = display.pane, editable = false)
+
+plot(dsBlocks ?  -1 * blkUnit : na, 'Dn 1',  f_dnBlk(1),  style = plot.style_columns, histbase = -(0 + DS_GAP) * blkUnit, display = display.pane, editable = false)
+plot(dsBlocks ?  -2 * blkUnit : na, 'Dn 2',  f_dnBlk(2),  style = plot.style_columns, histbase = -(1 + DS_GAP) * blkUnit, display = display.pane, editable = false)
+plot(dsBlocks ?  -3 * blkUnit : na, 'Dn 3',  f_dnBlk(3),  style = plot.style_columns, histbase = -(2 + DS_GAP) * blkUnit, display = display.pane, editable = false)
+plot(dsBlocks ?  -4 * blkUnit : na, 'Dn 4',  f_dnBlk(4),  style = plot.style_columns, histbase = -(3 + DS_GAP) * blkUnit, display = display.pane, editable = false)
+plot(dsBlocks ?  -5 * blkUnit : na, 'Dn 5',  f_dnBlk(5),  style = plot.style_columns, histbase = -(4 + DS_GAP) * blkUnit, display = display.pane, editable = false)
+plot(dsBlocks ?  -6 * blkUnit : na, 'Dn 6',  f_dnBlk(6),  style = plot.style_columns, histbase = -(5 + DS_GAP) * blkUnit, display = display.pane, editable = false)
+plot(dsBlocks ?  -7 * blkUnit : na, 'Dn 7',  f_dnBlk(7),  style = plot.style_columns, histbase = -(6 + DS_GAP) * blkUnit, display = display.pane, editable = false)
+plot(dsBlocks ?  -8 * blkUnit : na, 'Dn 8',  f_dnBlk(8),  style = plot.style_columns, histbase = -(7 + DS_GAP) * blkUnit, display = display.pane, editable = false)
+plot(dsBlocks ?  -9 * blkUnit : na, 'Dn 9',  f_dnBlk(9),  style = plot.style_columns, histbase = -(8 + DS_GAP) * blkUnit, display = display.pane, editable = false)
+plot(dsBlocks ? -10 * blkUnit : na, 'Dn 10', f_dnBlk(10), style = plot.style_columns, histbase = -(9 + DS_GAP) * blkUnit, display = display.pane, editable = false)
+
+// Fixed scale so the pane always spans the forecast caps
+plot(capUpper + 0.3 * blkUnit, 'Scale Top',    color(na), display = display.pane, editable = false)
+plot(capLower - 0.3 * blkUnit, 'Scale Bottom', color(na), display = display.pane, editable = false)
+
+// Lines
+plot(dsComb or not dsBlocks ? cappedCombForc : na,      'Combined Forecast',            lineColor,               2)
+plot(not dsBlocks and effFloor > 0 ? sizeForc : na,     'Effective Forecast (floored)', color.new(C_YELLOW, 20), 1, style = plot.style_linebr)
+plot(0,                                                 'Zero Line',                    regimeColor,             1, linestyle = plot.linestyle_dashed)
+plot(sizeForc,                                          'Sizing Forecast x10',          display = display.data_window)
+
+// Pane markers (only when blocks are off; blocks carry the highlight otherwise)
+plotshape(not dsBlocks and buySignal ? cappedCombForc : na, 'Buy',  shape.circle, location.absolute, color.new(C_GREEN, 3),  size = size.tiny)
+plotshape(not dsBlocks and trimLong  ? cappedCombForc : na, 'Trim', shape.circle, location.absolute, color.new(C_RED, 30),   size = size.tiny)
+plotshape(not dsBlocks and exitLong  ? cappedCombForc : na, 'Exit', shape.circle, location.absolute, color.new(C_RED, 10),   size = size.tiny)
+
+// Price chart labels
+plotshape(dsPrice and inTimeWindow and buySignal, 'Buy (price)',  shape.labelup,   location.belowbar, C_GREEN,              text = '▲', textcolor = color.white, size = size.small, force_overlay = true)
+plotshape(dsPrice and inTimeWindow and trimLong,  'Trim (price)', shape.labeldown, location.abovebar, color.new(C_RED, 30), text = '▼', textcolor = color.white, size = size.small, force_overlay = true)
+plotshape(dsPrice and inTimeWindow and exitLong,  'Exit (price)', shape.labeldown, location.abovebar, C_RED,                text = '✕', textcolor = color.white, size = size.small, force_overlay = true)
